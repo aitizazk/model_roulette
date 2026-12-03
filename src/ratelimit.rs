@@ -73,7 +73,10 @@ const QUOTA_MARKERS: &[&str] = &[
     "payment required",
     "spending limit",
     "usage limit",
+    "usage_limit",
     "monthly limit",
+    "exhausted your capacity",
+    "quota exceeded",
 ];
 
 const CONTEXT_MARKERS: &[&str] = &[
@@ -178,11 +181,30 @@ pub fn classify_stream_error(err: &Value) -> UpstreamFailure {
         .and_then(Value::as_str)
         .unwrap_or("stream error")
         .to_string();
-    let lower = format!("{ty} {}", message.to_ascii_lowercase());
-    let kind = if lower.contains("rate_limit") || lower.contains("rate limit") {
-        FailureKind::RateLimited
+    let status = err
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let lower = format!("{ty} {status} {}", message.to_ascii_lowercase());
+    let hint = body_hint(err, &message);
+    let kind = if lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("resource_exhausted")
+    {
+        if hint.is_none() && QUOTA_MARKERS.iter().any(|m| lower.contains(m)) {
+            FailureKind::QuotaExhausted
+        } else {
+            FailureKind::RateLimited
+        }
     } else if QUOTA_MARKERS.iter().any(|m| lower.contains(m)) {
-        FailureKind::QuotaExhausted
+        // A quota with a known reset time (subscription windows) is just a
+        // long rate limit.
+        if hint.is_some() {
+            FailureKind::RateLimited
+        } else {
+            FailureKind::QuotaExhausted
+        }
     } else if CONTEXT_MARKERS.iter().any(|m| lower.contains(m)) {
         FailureKind::ContextOverflow
     } else if lower.contains("authentication") || lower.contains("permission") {
@@ -196,8 +218,105 @@ pub fn classify_stream_error(err: &Value) -> UpstreamFailure {
         kind,
         status: None,
         message,
-        retry_after: None,
+        retry_after: hint,
     }
+}
+
+/// Reset hints inside an error body: Codex `resets_in_seconds`/`resets_at`,
+/// Gemini `retryDelay`, or "try again in 20s"/"reset after 3h2m" text.
+fn body_hint(v: &Value, text: &str) -> Option<Duration> {
+    if let Some(d) = find_key(v, "resets_in_seconds")
+        .and_then(Value::as_f64)
+        .map(|s| Duration::from_secs_f64(s.max(0.0)))
+    {
+        return Some(d);
+    }
+    if let Some(d) = find_key(v, "resets_at").and_then(|x| match x {
+        Value::Number(n) => n.as_f64().and_then(|n| parse_reset_value(&n.to_string())),
+        Value::String(s) => parse_reset_value(s),
+        _ => None,
+    }) {
+        return Some(d);
+    }
+    if let Some(d) = find_retry_delay(v) {
+        return Some(d);
+    }
+    text_hint(text)
+}
+
+fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|c| find_key(c, key))),
+        Value::Array(a) => a.iter().find_map(|c| find_key(c, key)),
+        _ => None,
+    }
+}
+
+fn text_hint(text: &str) -> Option<Duration> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["try again in ", "retry in ", "retry after ", "reset after "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+                .collect();
+            if let Some(d) = parse_go_duration(token.trim_end_matches('.')) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Codex (ChatGPT) usage windows: `x-codex-{primary,secondary}-used-percent`
+/// with `-reset-after-seconds` or `-reset-at`. Returns the longest reset of
+/// the exhausted windows.
+fn codex_exhausted(headers: &HeaderMap) -> Option<Duration> {
+    ["primary", "secondary"]
+        .iter()
+        .filter(|w| {
+            header_f64(headers, &format!("x-codex-{w}-used-percent")).is_some_and(|p| p >= 100.0)
+        })
+        .filter_map(|w| {
+            header_f64(headers, &format!("x-codex-{w}-reset-after-seconds"))
+                .map(|s| Duration::from_secs_f64(s.max(0.0)))
+                .or_else(|| {
+                    headers
+                        .get(format!("x-codex-{w}-reset-at"))
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_reset_value)
+                })
+        })
+        .max()
+}
+
+/// Claude subscription limits (`anthropic-ratelimit-unified-*`): when the
+/// request was rejected, the reset of the window that tripped.
+fn claude_unified_rejected(headers: &HeaderMap) -> Option<Duration> {
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::trim);
+    if h("anthropic-ratelimit-unified-status") != Some("rejected") {
+        return None;
+    }
+    let windows: Vec<Duration> = ["5h", "7d"]
+        .iter()
+        .filter(|w| h(&format!("anthropic-ratelimit-unified-{w}-status")) == Some("rejected"))
+        .filter_map(|w| h(&format!("anthropic-ratelimit-unified-{w}-reset")))
+        .filter_map(parse_reset_value)
+        .collect();
+    windows
+        .into_iter()
+        .max()
+        .or_else(|| h("anthropic-ratelimit-unified-reset").and_then(parse_reset_value))
 }
 
 /// Look for a reset hint in headers and body.
@@ -225,6 +344,12 @@ pub fn retry_hint(headers: &HeaderMap, body: &str) -> Option<Duration> {
     }
     if let Some(v) = h("retry-after-ms").and_then(|v| v.parse::<f64>().ok()) {
         return Some(Duration::from_secs_f64(v / 1000.0));
+    }
+    if let Some(d) = claude_unified_rejected(headers) {
+        return Some(d);
+    }
+    if let Some(d) = codex_exhausted(headers) {
+        return Some(d);
     }
 
     // Anthropic: RFC 3339 reset timestamps. Use the latest exhausted one or
@@ -278,27 +403,12 @@ pub fn retry_hint(headers: &HeaderMap, body: &str) -> Option<Duration> {
         return Some(d);
     }
 
-    // Gemini: google.rpc.RetryInfo { retryDelay: "37s" } in the body.
-    if let Ok(v) = serde_json::from_str::<Value>(body)
-        && let Some(d) = find_retry_delay(&v)
-    {
-        return Some(d);
+    // Body: Codex resets_in_seconds, Gemini RetryInfo, or reset text
+    // ("Please try again in 20s", "Your quota will reset after 3h2m.").
+    match serde_json::from_str::<Value>(body) {
+        Ok(v) => body_hint(&v, body),
+        Err(_) => text_hint(body),
     }
-    let lower = body.to_ascii_lowercase();
-    // "Please try again in 20s" / "retry in 1m30s" (OpenAI, Gemini text).
-    for marker in ["try again in ", "retry in ", "retry after "] {
-        if let Some(pos) = lower.find(marker) {
-            let rest = &lower[pos + marker.len()..];
-            let token: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
-                .collect();
-            if let Some(d) = parse_go_duration(&token) {
-                return Some(d);
-            }
-        }
-    }
-    None
 }
 
 fn pick_reset<'a>(
@@ -415,6 +525,7 @@ pub fn preemptive_cooldown(headers: &HeaderMap) -> Option<Duration> {
         .iter()
         .filter(|(rem, _)| h(rem) == Some("0"))
         .filter_map(|(_, reset)| h(reset).and_then(parse_reset_value))
+        .chain(codex_exhausted(headers))
         .filter(|d| *d > Duration::from_secs(1))
         .max()
 }
@@ -525,6 +636,54 @@ mod tests {
             classify(401, &HeaderMap::new(), "bad key").kind,
             FailureKind::AccountError
         );
+    }
+
+    #[test]
+    fn subscription_limits() {
+        // Claude Max: 5-hour window rejected.
+        let reset = (chrono::Utc::now().timestamp() + 3600).to_string();
+        let h = headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-reset", &reset),
+            ("anthropic-ratelimit-unified-reset", &reset),
+        ]);
+        let f = classify(
+            429,
+            &h,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}}"#,
+        );
+        assert_eq!(f.kind, FailureKind::RateLimited);
+        let secs = f.retry_after.unwrap().as_secs();
+        assert!((3590..=3600).contains(&secs), "{secs}");
+
+        // ChatGPT: usage limit with resets_in_seconds.
+        let f = classify(
+            429,
+            &HeaderMap::new(),
+            r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":5400}}"#,
+        );
+        assert_eq!(f.kind, FailureKind::RateLimited);
+        assert_eq!(f.retry_after, Some(Duration::from_secs(5400)));
+        let h = headers(&[
+            ("x-codex-primary-used-percent", "100.0"),
+            ("x-codex-primary-reset-after-seconds", "600"),
+            ("x-codex-secondary-used-percent", "40"),
+        ]);
+        assert_eq!(preemptive_cooldown(&h), Some(Duration::from_secs(600)));
+
+        // Gemini Code Assist: capacity exhausted with a reset in the text.
+        let f = classify(
+            429,
+            &HeaderMap::new(),
+            r#"{"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 2h30m.","status":"RESOURCE_EXHAUSTED"}}"#,
+        );
+        assert_eq!(f.kind, FailureKind::RateLimited);
+        assert_eq!(f.retry_after, Some(Duration::from_secs(9000)));
+        let f = classify_stream_error(
+            &serde_json::json!({"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}),
+        );
+        assert_eq!(f.kind, FailureKind::RateLimited);
     }
 
     #[test]

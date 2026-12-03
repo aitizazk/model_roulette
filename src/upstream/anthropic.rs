@@ -6,7 +6,10 @@ use futures::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
-use super::{Call, UpstreamResponse, is_event_stream, message_to_events, post_json, sse_events};
+use super::{
+    Call, Creds, UpstreamResponse, is_event_stream, message_to_events, post_json, sse_events,
+};
+use crate::auth::{CLAUDE_CODE_IDENTITY, CLAUDE_OAUTH_BETA};
 use crate::config::AuthStyle;
 use crate::ratelimit::{FailureKind, UpstreamFailure, classify_stream_error};
 use crate::state::StateStore;
@@ -19,7 +22,11 @@ const ANTHROPIC_ONLY_FIELDS: &[&str] = &[
     "mcp_servers",
 ];
 
-pub fn build_request(call: &Call<'_>, store: &StateStore) -> (Value, Vec<(String, String)>) {
+pub fn build_request(
+    call: &Call<'_>,
+    store: &StateStore,
+    creds: &Creds,
+) -> (Value, Vec<(String, String)>) {
     let acct = call.account;
     let quirks = acct.cfg.preset().quirks;
     let mut body = call.request.clone();
@@ -56,6 +63,9 @@ pub fn build_request(call: &Call<'_>, store: &StateStore) -> (Value, Vec<(String
         }
     }
     fix_thinking_constraint(obj);
+    if creds.oauth {
+        ensure_claude_code_identity(obj);
+    }
 
     let mut headers = vec![(
         "anthropic-version".to_string(),
@@ -65,31 +75,76 @@ pub fn build_request(call: &Call<'_>, store: &StateStore) -> (Value, Vec<(String
             .unwrap_or("2023-06-01")
             .to_string(),
     )];
+    let mut betas: Vec<&str> = Vec::new();
     if quirks.forward_anthropic_extras
         && let Some(beta) = call
             .client_headers
             .get("anthropic-beta")
             .and_then(|v| v.to_str().ok())
     {
-        let filtered: Vec<&str> = beta
-            .split(',')
-            .map(str::trim)
-            .filter(|b| !b.is_empty() && !b.starts_with("oauth-"))
-            .collect();
-        if !filtered.is_empty() {
-            headers.push(("anthropic-beta".into(), filtered.join(",")));
+        betas.extend(
+            beta.split(',')
+                .map(str::trim)
+                .filter(|b| !b.is_empty() && !b.starts_with("oauth-")),
+        );
+    }
+    if creds.oauth {
+        betas.insert(0, CLAUDE_OAUTH_BETA);
+    }
+    if !betas.is_empty() {
+        headers.push(("anthropic-beta".into(), betas.join(",")));
+    }
+    if let Some(key) = &creds.secret {
+        let bearer = creds.oauth || acct.cfg.auth == Some(AuthStyle::Bearer);
+        if bearer {
+            headers.push(("authorization".into(), format!("Bearer {key}")));
+        } else {
+            headers.push(("x-api-key".into(), key.clone()));
+            if quirks.bearer_too {
+                headers.push(("authorization".into(), format!("Bearer {key}")));
+            }
         }
     }
-    if let Some(key) = &acct.api_key {
-        match acct.cfg.auth.unwrap_or(AuthStyle::Default) {
-            AuthStyle::Default => headers.push(("x-api-key".into(), key.clone())),
-            AuthStyle::Bearer => headers.push(("authorization".into(), format!("Bearer {key}"))),
-        }
+    if creds.oauth {
+        headers.push(("x-app".into(), "cli".into()));
     }
     for (k, v) in &acct.cfg.headers {
         headers.push((k.clone(), v.clone()));
     }
     (body, headers)
+}
+
+/// Claude subscription tokens are only accepted for Claude Code requests:
+/// make sure the system prompt opens with Claude Code's identity line.
+/// Requests from Claude Code itself already do.
+fn ensure_claude_code_identity(obj: &mut serde_json::Map<String, Value>) {
+    let identity = json!({"type": "text", "text": CLAUDE_CODE_IDENTITY});
+    let has = |t: &str| t.trim_start().starts_with("You are Claude Code");
+    let system = match obj.remove("system") {
+        None | Some(Value::Null) => vec![identity],
+        Some(Value::String(s)) if has(&s) => vec![json!({"type": "text", "text": s})],
+        Some(Value::String(s)) => vec![identity, json!({"type": "text", "text": s})],
+        Some(Value::Array(mut blocks)) => {
+            let present = blocks
+                .iter()
+                .any(|b| b.get("text").and_then(Value::as_str).is_some_and(has));
+            if !present {
+                // Keep Claude Code's billing marker block first if present.
+                let at = blocks
+                    .iter()
+                    .position(|b| {
+                        !b.get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.starts_with("x-anthropic-billing-header:"))
+                    })
+                    .unwrap_or(blocks.len());
+                blocks.insert(at, identity);
+            }
+            blocks
+        }
+        Some(other) => vec![identity, other],
+    };
+    obj.insert("system".into(), Value::Array(system));
 }
 
 /// Drop thinking blocks this account can't verify (produced by another
@@ -196,9 +251,10 @@ pub async fn send(
     http: &reqwest::Client,
     store: &Arc<StateStore>,
     call: Call<'_>,
+    creds: Creds,
 ) -> Result<UpstreamResponse, UpstreamFailure> {
-    let (body, headers) = build_request(&call, store);
-    let url = format!("{}/v1/messages", call.account.base_url);
+    let (body, headers) = build_request(&call, store, &creds);
+    let url = format!("{}/v1/messages", creds.base_url);
     let mut req = http.post(&url);
     for (k, v) in &headers {
         req = req.header(k, v);
@@ -259,18 +315,10 @@ mod tests {
             id: "a".into(),
             provider: kind,
             model: Some("m".into()),
-            compact_model: None,
-            fast_model: None,
             api_key: Some("k".into()),
-            api_key_env: None,
             base_url: Some("http://x".into()),
-            auth: None,
-            context_window: None,
             max_output_tokens: Some(1000),
-            reasoning_effort: None,
-            headers: Default::default(),
-            drop_fields: vec![],
-            enabled: true,
+            ..Default::default()
         })
     }
 
@@ -305,7 +353,11 @@ mod tests {
                 ]
             }),
         };
-        let (body, headers) = build_request(&call, &store);
+        let creds = Creds {
+            secret: Some("k".into()),
+            ..Default::default()
+        };
+        let (body, headers) = build_request(&call, &store, &creds);
         assert_eq!(body["max_tokens"], 1000);
         assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
         assert_eq!(body["messages"][3]["content"][0]["type"], "tool_use");
@@ -329,8 +381,60 @@ mod tests {
             client_headers: &h,
             request: json!({"messages":[{"role":"user","content":"hi"}],"context_management":{},"output_config":{}}),
         };
-        let (body, _) = build_request(&call, &store);
+        let (body, _) = build_request(&call, &store, &Creds::default());
         assert!(body.get("context_management").is_none());
         assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn subscription_uses_bearer_beta_and_identity() {
+        let store = StateStore::open(None);
+        let acct = account(ProviderKind::ClaudeSubscription);
+        let mut h = HeaderMap::new();
+        h.insert(
+            "anthropic-beta",
+            "oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14"
+                .parse()
+                .unwrap(),
+        );
+        let creds = Creds {
+            secret: Some("tok".into()),
+            oauth: true,
+            ..Default::default()
+        };
+        for (system, blocks) in [
+            (json!("Be terse."), 2),
+            (
+                json!([{"type":"text","text":"x-anthropic-billing-header: cc"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}]),
+                2,
+            ),
+            (Value::Null, 1),
+        ] {
+            let call = Call {
+                account: &acct,
+                model: "m".into(),
+                client_headers: &h,
+                request: json!({"system": system, "messages":[{"role":"user","content":"hi"}]}),
+            };
+            let (body, headers) = build_request(&call, &store, &creds);
+            let sys = body["system"].as_array().unwrap();
+            assert_eq!(sys.len(), blocks, "{sys:?}");
+            assert!(sys.iter().any(|b| b["text"] == CLAUDE_CODE_IDENTITY));
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "authorization" && v == "Bearer tok")
+            );
+            assert!(!headers.iter().any(|(k, _)| k == "x-api-key"));
+            let beta = &headers
+                .iter()
+                .find(|(k, _)| k == "anthropic-beta")
+                .unwrap()
+                .1;
+            assert_eq!(
+                beta,
+                "oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14"
+            );
+        }
     }
 }

@@ -42,9 +42,11 @@ convert *into* it; upstream adapters convert *out of* it.
 
 | Module | Responsibility |
 |---|---|
-| `src/main.rs` | CLI (clap): init/serve/status/reset/setup/install/launch/mock-upstream |
+| `src/main.rs` | CLI (clap): init/serve/status/reset/login/setup/install/launch/mock-upstream |
 | `src/config.rs` | TOML config types, defaults, validation, `EXAMPLE_CONFIG` |
-| `src/providers.rs` | `ProviderKind` → `Preset` (wire, base URL, default models, quirks) |
+| `src/providers.rs` | `ProviderKind` → `Preset` (wire, base URL, default models, quirks, `AuthMode`) |
+| `src/auth.rs` | subscription logins: login-file formats (Claude Code, Codex, Gemini CLI, Copilot), token refresh + write-back, Copilot token exchange, Code Assist project discovery |
+| `src/login.rs` | `login` command: PKCE (Claude, ChatGPT, Google) and GitHub device flow |
 | `src/canonical.rs` | helpers on canonical requests: digests/hashes, token estimates, `sanitize_messages`, `Accumulator` (events → message) |
 | `src/ratelimit.rs` | classify upstream failures (`FailureKind`), parse reset hints from headers/bodies |
 | `src/state.rs` | persisted state (cooldowns, sessions, checkpoints, signature & tool-extra caches), debounced JSON flush |
@@ -52,6 +54,9 @@ convert *into* it; upstream adapters convert *out of* it.
 | `src/compaction.rs` | boundary choice, transcript rendering, chunking, prompts, fallback summary, checkpoint apply/make |
 | `src/upstream/anthropic.rs` | Anthropic wire: request cleanup (foreign thinking, beta headers, tool ids), SSE passthrough |
 | `src/upstream/openai_chat.rs` | Chat Completions wire: request conversion, `ChunkConverter` (chunks → canonical events), provider quirks |
+| `src/upstream/codex.rs` | ChatGPT subscription wire (Codex backend Responses API): request conversion, `ResponsesConverter` |
+| `src/upstream/gemini.rs` | Google login wire (Code Assist `generateContent`): request conversion, `GeminiConverter` |
+| `src/upstream/mod.rs` | `Account`, `creds()` (API key or refreshed OAuth token per call), 401 → refresh → retry once, wire dispatch |
 | `src/frontend/anthropic.rs` | `/v1/messages`, `/count_tokens`, passthrough of non-roulette models |
 | `src/frontend/responses.rs` | `/v1/responses` (Codex): input items/tools → canonical; `ResponsesEncoder` |
 | `src/frontend/chat.rs` | `/v1/chat/completions` for generic harnesses |
@@ -100,7 +105,15 @@ convert *into* it; upstream adapters convert *out of* it.
    (`tool_extras`).
 7. **Client credentials are never forwarded upstream** except in explicit
    passthrough mode (non-roulette model names, Anthropic front end only).
-   Account keys come from config/env only.
+   Account keys come from config/env only; subscription tokens come from
+   login files only.
+8. **Subscriptions share the official CLI's login.** `AuthMode::OAuth`
+   accounts read the CLI's own login file (or `model-roulette login`'s
+   copy under `~/.model-roulette/credentials/`), refresh shortly before
+   expiry (60s margin, so the CLI usually refreshes first) and write tokens
+   back in the same format. Endpoints, client ids and headers mirror the
+   official CLIs; Claude OAuth requests carry `oauth-2025-04-20` and the
+   Claude Code identity line as the first system block.
 
 ## Conventions
 
@@ -133,6 +146,12 @@ events, return pre-stream errors via `ratelimit::classify`, and yield
 in-stream errors via `classify_stream_error`. Dispatch it in
 `upstream::send`.
 
+**Add a subscription provider:** add an `OAuthProvider` variant, its
+login-file `parse`/`patch`, refresh and default file in `src/auth.rs`, a
+login flow in `src/login.rs`, any per-call headers in `upstream::creds`,
+mock endpoints in `src/mock.rs` and an integration test that logs in from a
+temp login file (see `subscribe()` in `tests/integration.rs`).
+
 **Add a harness:** new module in `src/harness/` implementing `Harness`
 (id, aliases, protocol, `launch`, `setup_instructions`, `install`).
 Register it in `registry()`. If it speaks a new protocol, add a front end
@@ -158,5 +177,7 @@ binaries with the mock providers:
   `exec_command` tool calls, reasoning display, rotation across resumed
   turns.
 
-Real provider APIs were not exercised in development (no keys); the
-adapters follow each provider's documented wire format.
+Real provider APIs and subscriptions were not exercised in development (no
+keys); the API adapters follow each provider's documented wire format, and
+the subscription endpoints/client ids were taken from the official CLI
+packages (Claude Code 2.1.335, Codex 0.173.0, Gemini CLI core 0.72.0).

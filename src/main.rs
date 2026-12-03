@@ -45,6 +45,15 @@ enum Cmd {
     },
     /// Clear cooldowns (all accounts, or one).
     Reset { account: Option<String> },
+    /// Sign a subscription account in (Claude Pro/Max, ChatGPT, Google,
+    /// GitHub Copilot) and store its login for the proxy.
+    Login {
+        /// Account id from the config.
+        account: String,
+        /// Print the URL instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// List supported provider kinds.
     Providers,
     /// List supported coding harnesses.
@@ -134,7 +143,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             std::fs::write(&path, EXAMPLE_CONFIG)?;
             println!(
-                "wrote {}\nEdit the [[accounts]] list, export your API keys, then run `model-roulette serve`.",
+                "wrote {}\nEdit the [[accounts]] list. Subscriptions reuse your Claude Code / Codex / Gemini CLI login\n(or run `model-roulette login <id>`); API-key accounts read the env vars named there.\nThen run `model-roulette status` and `model-roulette serve`.",
                 path.display()
             );
         }
@@ -185,19 +194,50 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     .unwrap_or_default()
             );
         }
+        Cmd::Login {
+            account,
+            no_browser,
+        } => {
+            let cfg = load_config(&cli)?;
+            let acct = cfg
+                .accounts
+                .iter()
+                .find(|a| &a.id == account)
+                .with_context(|| format!("no account '{account}' in the config"))?;
+            let path = model_roulette::login::login(acct, !no_browser).await?;
+            println!("logged in: {account} -> {}", path.display());
+            // Clear an auth cooldown left over from before the login.
+            let _ = reqwest::Client::new()
+                .post(format!(
+                    "{}/roulette/reset?account={account}",
+                    cfg.base_url()
+                ))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+            let store = StateStore::open(Some(cfg.state_file()));
+            store.reset_account(Some(account));
+            let _ = store.flush();
+        }
         Cmd::Providers => {
             println!(
-                "{:<22} {:<22} {:<26} key env var",
+                "{:<22} {:<30} {:<24} auth",
                 "provider", "name", "default model"
             );
             for k in ProviderKind::all() {
                 let p = k.preset();
+                let auth = match p.auth {
+                    model_roulette::providers::AuthMode::OAuth(o) => {
+                        format!("subscription login: {}", o.cli_name())
+                    }
+                    _ => format!("api key: {}", p.api_key_env.unwrap_or("(set api_key_env)")),
+                };
                 println!(
-                    "{:<22} {:<22} {:<26} {}",
+                    "{:<22} {:<30} {:<24} {}",
                     k.as_str(),
                     p.display,
                     p.default_model.unwrap_or("(set model)"),
-                    p.api_key_env.unwrap_or("(set api_key_env)")
+                    auth
                 );
             }
         }
@@ -312,7 +352,11 @@ fn print_status(s: &Value) {
         let state = if !a["enabled"].as_bool().unwrap_or(true) {
             "disabled".to_string()
         } else if !a["has_key"].as_bool().unwrap_or(true) {
-            "no key".to_string()
+            if a["subscription"].as_bool().unwrap_or(false) {
+                "not logged in".to_string()
+            } else {
+                "no key".to_string()
+            }
         } else if a["available"].as_bool().unwrap_or(false) {
             "ready".to_string()
         } else {
@@ -331,6 +375,9 @@ fn print_status(s: &Value) {
             a["requests"].as_u64().unwrap_or(0),
             a["failures"].as_u64().unwrap_or(0)
         );
+        if let Some(src) = a["auth"].as_str() {
+            println!("    {src}");
+        }
         if let Some(e) = a["last_error"].as_str()
             && !a["available"].as_bool().unwrap_or(true)
         {

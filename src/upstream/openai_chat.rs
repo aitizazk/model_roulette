@@ -11,7 +11,7 @@ use futures::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
-use super::{Call, UpstreamResponse, is_event_stream, post_json, sse_events};
+use super::{Call, Creds, UpstreamResponse, is_event_stream, post_json, sse_events};
 use crate::canonical::{blocks, role, system_text, tool_result_text};
 use crate::providers::Quirks;
 use crate::ratelimit::{FailureKind, UpstreamFailure, classify_stream_error};
@@ -19,7 +19,7 @@ use crate::state::StateStore;
 
 /// Dummy signature Gemini documents for function calls whose real thought
 /// signature is unknown (e.g. history produced by another model).
-const GEMINI_SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
+pub(crate) const GEMINI_SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// Maps canonical tool names to names valid for OpenAI-style APIs
 /// (`^[a-zA-Z0-9_-]{1,64}$`) and back.
@@ -242,7 +242,7 @@ fn convert_user(m: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn image_part(b: &Value) -> Option<Value> {
+pub(crate) fn image_part(b: &Value) -> Option<Value> {
     if b.get("type").and_then(Value::as_str) != Some("image") {
         return None;
     }
@@ -335,7 +335,7 @@ const GEMINI_UNSUPPORTED: &[&str] = &[
     "default",
 ];
 
-fn clean_schema(v: &mut Value, gemini: bool) {
+pub(crate) fn clean_schema(v: &mut Value, gemini: bool) {
     match v {
         Value::Object(map) => {
             map.remove("$schema");
@@ -368,15 +368,21 @@ pub async fn send(
     http: &reqwest::Client,
     store: &Arc<StateStore>,
     call: Call<'_>,
+    creds: Creds,
 ) -> Result<UpstreamResponse, UpstreamFailure> {
     let (body, names) = build_request(&call, store);
     let acct = call.account;
-    let url = format!("{}/chat/completions", acct.base_url);
+    let url = format!("{}/chat/completions", creds.base_url);
     let mut req = http.post(&url);
-    if let Some(key) = &acct.api_key {
+    if let Some(key) = &creds.secret {
         req = req.header("authorization", format!("Bearer {key}"));
     }
-    for (k, v) in &acct.cfg.headers {
+    for (k, v) in creds
+        .headers
+        .iter()
+        .map(|(k, v)| (k, v))
+        .chain(&acct.cfg.headers)
+    {
         req = req.header(k, v);
     }
     let resp = post_json(req, &body).await?;
@@ -722,18 +728,10 @@ mod tests {
             id: "a".into(),
             provider: kind,
             model: Some("m".into()),
-            compact_model: None,
-            fast_model: None,
             api_key: Some("k".into()),
-            api_key_env: None,
             base_url: Some("http://x/v1".into()),
-            auth: None,
-            context_window: None,
-            max_output_tokens: None,
             reasoning_effort: Some("low".into()),
-            headers: Default::default(),
-            drop_fields: vec![],
-            enabled: true,
+            ..Default::default()
         })
     }
 

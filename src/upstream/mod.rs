@@ -6,6 +6,8 @@
 //! over; errors inside the stream are yielded as `Err` items.
 
 pub mod anthropic;
+pub mod codex;
+pub mod gemini;
 pub mod openai_chat;
 
 use std::pin::Pin;
@@ -16,38 +18,133 @@ use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
+use crate::auth::OAuth;
 use crate::config::AccountConfig;
-use crate::providers::Wire;
+use crate::providers::{OAuthProvider, Wire};
 use crate::ratelimit::{UpstreamFailure, classify};
 use crate::state::StateStore;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<Value, UpstreamFailure>> + Send>>;
 
 /// A configured account with its credentials resolved.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Account {
     pub cfg: AccountConfig,
+    /// API key (API-key accounts only).
     pub api_key: Option<String>,
     pub base_url: String,
+    /// Subscription login (OAuth accounts only).
+    pub oauth: Option<Arc<OAuth>>,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("id", &self.cfg.id)
+            .field("provider", &self.cfg.provider)
+            .finish()
+    }
 }
 
 impl Account {
     pub fn from_config(cfg: AccountConfig) -> Self {
-        let api_key = cfg.resolve_api_key();
+        let oauth = OAuth::for_account(&cfg).map(Arc::new);
+        let api_key = if oauth.is_some() {
+            None
+        } else {
+            cfg.resolve_api_key()
+        };
         let base_url = cfg.base_url().unwrap_or_default();
         Self {
             cfg,
             api_key,
             base_url,
+            oauth,
         }
     }
 
     pub fn id(&self) -> &str {
         &self.cfg.id
     }
+
+    /// Whether the account has an API key or a subscription login.
+    pub fn has_credentials(&self) -> bool {
+        match &self.oauth {
+            Some(o) => o.available(),
+            None => self.api_key.is_some(),
+        }
+    }
+
+    /// Where the credentials come from, for `status`.
+    pub fn auth_source(&self) -> String {
+        match &self.oauth {
+            Some(o) => format!("subscription: {}", o.source()),
+            None => match self.cfg.api_key_env_name() {
+                Some(v) if self.cfg.api_key.is_none() => format!("api key: ${v}"),
+                _ => "api key".into(),
+            },
+        }
+    }
+}
+
+/// Credentials for one upstream call.
+#[derive(Debug, Clone, Default)]
+pub struct Creds {
+    /// Bearer token (OAuth accounts) or API key.
+    pub secret: Option<String>,
+    pub oauth: bool,
+    pub base_url: String,
+    /// Provider-specific headers (ChatGPT account id, Copilot editor ids).
+    pub headers: Vec<(String, String)>,
+    /// Google Code Assist project.
+    pub project: Option<String>,
+}
+
+/// Resolve credentials for an account, refreshing OAuth tokens as needed.
+pub async fn creds(http: &reqwest::Client, acct: &Account) -> Result<Creds, UpstreamFailure> {
+    let Some(oauth) = &acct.oauth else {
+        return Ok(Creds {
+            secret: acct.api_key.clone(),
+            oauth: false,
+            base_url: acct.base_url.clone(),
+            ..Default::default()
+        });
+    };
+    let token = oauth.token(http).await?;
+    let mut c = Creds {
+        secret: Some(token.access.clone()),
+        oauth: true,
+        base_url: acct.base_url.clone(),
+        ..Default::default()
+    };
+    match oauth.provider {
+        OAuthProvider::Claude => {}
+        OAuthProvider::Openai => {
+            if let Some(id) = &token.account_id {
+                c.headers.push(("chatgpt-account-id".into(), id.clone()));
+            }
+        }
+        OAuthProvider::Google => {
+            c.project = Some(oauth.project(http, &acct.base_url, &token.access).await?);
+        }
+        OAuthProvider::Github => {
+            if acct.cfg.base_url.is_none()
+                && let Some(api) = &token.api_base
+            {
+                c.base_url = api.clone();
+            }
+            for (k, v) in crate::auth::COPILOT_HEADERS {
+                c.headers.push((k.to_string(), v.to_string()));
+            }
+            c.headers
+                .push(("openai-intent".into(), "conversation-panel".into()));
+        }
+    }
+    Ok(c)
 }
 
 /// One upstream call.
+#[derive(Clone)]
 pub struct Call<'a> {
     pub account: &'a Account,
     pub model: String,
@@ -67,9 +164,36 @@ pub async fn send(
     store: &Arc<StateStore>,
     call: Call<'_>,
 ) -> Result<UpstreamResponse, UpstreamFailure> {
+    let acct = call.account;
+    let first = send_once(http, store, call.clone()).await;
+    // A subscription token can be revoked or rotated before its expiry
+    // (e.g. the CLI sharing the login refreshed it): refresh once and retry.
+    if let Err(f) = &first
+        && f.status == Some(401)
+        && let Some(oauth) = &acct.oauth
+        && oauth.static_token.is_none()
+    {
+        tracing::info!(
+            account = acct.id(),
+            "subscription token rejected; refreshing"
+        );
+        oauth.invalidate().await;
+        return send_once(http, store, call).await;
+    }
+    first
+}
+
+async fn send_once(
+    http: &reqwest::Client,
+    store: &Arc<StateStore>,
+    call: Call<'_>,
+) -> Result<UpstreamResponse, UpstreamFailure> {
+    let creds = creds(http, call.account).await?;
     match call.account.cfg.wire() {
-        Wire::Anthropic => anthropic::send(http, store, call).await,
-        Wire::OpenAiChat => openai_chat::send(http, store, call).await,
+        Wire::Anthropic => anthropic::send(http, store, call, creds).await,
+        Wire::OpenAiChat => openai_chat::send(http, store, call, creds).await,
+        Wire::CodexResponses => codex::send(http, store, call, creds).await,
+        Wire::CodeAssist => gemini::send(http, store, call, creds).await,
     }
 }
 

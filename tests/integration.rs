@@ -42,6 +42,7 @@ fn account(id: &str, kind: ProviderKind, key: &str, base: &str) -> AccountConfig
         headers: Default::default(),
         drop_fields: vec![],
         enabled: true,
+        ..Default::default()
     }
 }
 
@@ -795,4 +796,341 @@ async fn proxy_api_key_is_enforced() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
+}
+
+// ---- subscriptions (OAuth logins) ------------------------------------------
+
+fn write_login(dir: &std::path::Path, name: &str, v: Value) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, v.to_string()).unwrap();
+    p
+}
+
+/// Make account `id` log in from `login` instead of an API key.
+fn subscribe(cfg: &mut Config, id: &str, login: std::path::PathBuf, base: Option<String>) {
+    let mock = cfg.server.passthrough_base_url.clone();
+    let a = cfg.accounts.iter_mut().find(|a| a.id == id).unwrap();
+    a.api_key = None;
+    a.api_key_env = Some("MR_TEST_UNSET_TOKEN".into());
+    a.credentials_file = Some(login);
+    a.base_url = base;
+    a.token_url = Some(match a.provider {
+        ProviderKind::Copilot => format!("{mock}/copilot_internal/v2/token"),
+        _ => format!("{mock}/oauth/token"),
+    });
+}
+
+fn temp_dir() -> TempDir {
+    TempDir(std::env::temp_dir().join(format!("mr-login-{}", uuid::Uuid::new_v4())))
+}
+
+fn tool_uses(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|e| e["type"] == "content_block_start" && e["content_block"]["type"] == "tool_use")
+        .map(|e| e["content_block"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn claude_subscription_refreshes_expired_login_and_identifies_as_claude_code() {
+    let dir = temp_dir();
+    let login = write_login(
+        &dir.0,
+        "credentials.json",
+        json!({"claudeAiOauth": {"accessToken": "stale", "refreshToken": "rt:max-sub",
+            "expiresAt": 1000, "subscriptionType": "max"}}),
+    );
+    let l = login.clone();
+    let env = setup(&[("max", ProviderKind::ClaudeSubscription, "")], move |c| {
+        let base = c.server.passthrough_base_url.clone();
+        subscribe(c, "max", l, Some(base));
+    })
+    .await;
+    let (st, h, ev) = env
+        .anthropic("S", req(vec![json!({"role":"user","content":"hello"})]))
+        .await;
+    assert_eq!(st, 200, "{ev:?}");
+    assert_eq!(h["x-model-roulette-account"], "max");
+    assert!(text_of(&ev).contains("[max-sub/max-model]"));
+
+    let r = env.requests_for("max-sub").pop().unwrap();
+    assert_eq!(r["headers"]["authorization"], "Bearer max-sub");
+    assert!(r["headers"].get("x-api-key").is_none());
+    assert!(
+        r["headers"]["anthropic-beta"]
+            .as_str()
+            .unwrap()
+            .contains("oauth-2025-04-20")
+    );
+    assert_eq!(
+        r["body"]["system"][0]["text"],
+        "You are Claude Code, Anthropic's official CLI for Claude."
+    );
+    assert_eq!(r["body"]["system"][1]["text"], "You are a coding agent.");
+
+    // The refreshed login was written back in Claude Code's format.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&login).unwrap()).unwrap();
+    assert_eq!(saved["claudeAiOauth"]["accessToken"], "max-sub");
+    assert_eq!(saved["claudeAiOauth"]["subscriptionType"], "max");
+    assert!(saved["claudeAiOauth"]["expiresAt"].as_i64().unwrap() > chrono_now_ms());
+
+    // A second request reuses the cached token: no further refresh.
+    env.anthropic("S", req(vec![json!({"role":"user","content":"again"})]))
+        .await;
+    assert_eq!(env.mock.refreshed.lock().unwrap().len(), 1);
+    let status = env.status().await;
+    assert_eq!(status["accounts"][0]["subscription"], true);
+}
+
+fn chrono_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn rejected_subscription_token_is_refreshed_once() {
+    let dir = temp_dir();
+    let login = write_login(
+        &dir.0,
+        "c.json",
+        json!({"claudeAiOauth": {"accessToken": "max?bad_token", "refreshToken": "rt:max?bad_token",
+            "expiresAt": chrono_now_ms() + 3_600_000}}),
+    );
+    let env = setup(&[("max", ProviderKind::ClaudeSubscription, "")], move |c| {
+        let base = c.server.passthrough_base_url.clone();
+        subscribe(c, "max", login, Some(base));
+    })
+    .await;
+    let (st, h, ev) = env
+        .anthropic("S", req(vec![json!({"role":"user","content":"hello"})]))
+        .await;
+    assert_eq!(st, 200, "{ev:?}");
+    assert_eq!(h["x-model-roulette-account"], "max");
+    assert_eq!(env.mock.refreshed.lock().unwrap().len(), 1);
+    assert_eq!(env.requests_for("max").len(), 2); // 401, then the retry
+}
+
+#[tokio::test]
+async fn subscription_without_login_is_skipped_and_revoked_login_fails_over() {
+    let dir = temp_dir();
+    let revoked = write_login(
+        &dir.0,
+        "revoked.json",
+        json!({"tokens": {"access_token": "x", "refresh_token": "rt:bad"}}),
+    );
+    // Expired JWT so the proxy must refresh (and the refresh is refused).
+    let access = format!("e30.{}.s", base64_url(&json!({"exp": 1000}).to_string()));
+    std::fs::write(
+        &revoked,
+        json!({"tokens": {"access_token": access, "refresh_token": "rt:bad", "account_id": "a"}})
+            .to_string(),
+    )
+    .unwrap();
+    let missing = dir.0.join("nope.json");
+    let env = setup(
+        &[
+            ("max", ProviderKind::ClaudeSubscription, ""),
+            ("gpt", ProviderKind::Chatgpt, ""),
+            ("claude", ProviderKind::Anthropic, "claude"),
+        ],
+        move |c| {
+            let base = c.server.passthrough_base_url.clone();
+            subscribe(c, "max", missing, Some(base.clone()));
+            subscribe(c, "gpt", revoked, Some(format!("{base}/backend-api/codex")));
+        },
+    )
+    .await;
+    let (st, h, _) = env
+        .anthropic("S", req(vec![json!({"role":"user","content":"hello"})]))
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(h["x-model-roulette-account"], "claude");
+    let status = env.status().await;
+    assert_eq!(status["accounts"][0]["has_key"], false);
+    assert_eq!(status["accounts"][1]["last_failure"], "account_error");
+    assert!(
+        status["accounts"][1]["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("model-roulette login gpt")
+    );
+}
+
+fn base64_url(s: &str) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let b = s.as_bytes();
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &x)| acc | (x as u32) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn chatgpt_subscription_roundtrip_and_usage_limit_failover() {
+    let dir = temp_dir();
+    let login = write_login(
+        &dir.0,
+        "auth.json",
+        json!({"OPENAI_API_KEY": null, "tokens": {"access_token": "gpt-sub?rl_after=2&retry_after=900",
+            "refresh_token": "rt:unused", "account_id": "acc-123"}}),
+    );
+    let env = setup(
+        &[
+            ("gpt", ProviderKind::Chatgpt, ""),
+            ("claude", ProviderKind::Anthropic, "claude"),
+        ],
+        move |c| {
+            let base = c.server.passthrough_base_url.clone();
+            subscribe(c, "gpt", login, Some(format!("{base}/backend-api/codex")));
+        },
+    )
+    .await;
+
+    let (st, h, ev) = env
+        .anthropic(
+            "S",
+            req(vec![
+                json!({"role":"user","content":"CALL_TOOL Read {\"path\":\"a.rs\"}"}),
+            ]),
+        )
+        .await;
+    assert_eq!(st, 200, "{ev:?}");
+    assert_eq!(h["x-model-roulette-account"], "gpt");
+    let tools = tool_uses(&ev);
+    assert_eq!(tools.len(), 1, "{ev:?}");
+    assert_eq!(tools[0]["name"], "Read");
+    let call_id = tools[0]["id"].as_str().unwrap().to_string();
+    let input: String = ev
+        .iter()
+        .filter_map(|e| e["delta"]["partial_json"].as_str())
+        .collect();
+    assert_eq!(
+        serde_json::from_str::<Value>(&input).unwrap()["path"],
+        "a.rs"
+    );
+
+    let r = env.requests_for("gpt-sub").pop().unwrap();
+    assert_eq!(r["wire"], "codex");
+    assert_eq!(r["headers"]["chatgpt-account-id"], "acc-123");
+    assert_eq!(
+        r["headers"]["authorization"],
+        "Bearer gpt-sub?rl_after=2&retry_after=900"
+    );
+    assert_eq!(r["body"]["instructions"], "You are a coding agent.");
+    assert_eq!(r["body"]["model"], "gpt-model");
+
+    // Tool result goes back as function_call_output.
+    let history = vec![
+        json!({"role":"user","content":"CALL_TOOL Read {\"path\":\"a.rs\"}"}),
+        json!({"role":"assistant","content":[{"type":"tool_use","id":call_id,"name":"Read","input":{"path":"a.rs"}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":"fn main() {}"}]}),
+    ];
+    let (st, _, ev) = env.anthropic("S", req(history.clone())).await;
+    assert_eq!(st, 200);
+    assert!(
+        text_of(&ev).contains("tool result received: fn main() {}"),
+        "{}",
+        text_of(&ev)
+    );
+    let r = env.requests_for("gpt-sub").pop().unwrap();
+    let input = r["body"]["input"].as_array().unwrap();
+    assert_eq!(input[1]["type"], "function_call");
+    assert_eq!(input[2]["type"], "function_call_output");
+
+    // Third call: ChatGPT usage limit -> session moves to claude, gpt benched
+    // until the window resets.
+    let mut more = history;
+    more.push(json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}));
+    more.push(json!({"role":"user","content":"next"}));
+    let (st, h, _) = env.anthropic("S", req(more)).await;
+    assert_eq!(st, 200);
+    assert_eq!(h["x-model-roulette-account"], "claude");
+    let status = env.status().await;
+    let cd = status["accounts"][0]["cooldown_remaining_secs"]
+        .as_i64()
+        .unwrap();
+    assert!((890..=900).contains(&cd), "{cd}");
+}
+
+#[tokio::test]
+async fn gemini_login_discovers_project_and_keeps_thought_signatures() {
+    let dir = temp_dir();
+    let login = write_login(
+        &dir.0,
+        "oauth_creds.json",
+        json!({"access_token": "gem-sub?thought_sig", "refresh_token": "rt:x",
+            "expiry_date": chrono_now_ms() + 3_600_000}),
+    );
+    let env = setup(&[("gem", ProviderKind::GeminiCli, "")], move |c| {
+        let base = c.server.passthrough_base_url.clone();
+        subscribe(c, "gem", login, Some(base));
+    })
+    .await;
+    let first = json!({"role":"user","content":"CALL_TOOL Read {\"path\":\"b.rs\"}"});
+    let (st, _, ev) = env.anthropic("G", req(vec![first.clone()])).await;
+    assert_eq!(st, 200, "{ev:?}");
+    let tools = tool_uses(&ev);
+    assert_eq!(tools.len(), 1, "{ev:?}");
+    let id = tools[0]["id"].as_str().unwrap().to_string();
+    let r = env.requests_for("gem-sub").pop().unwrap();
+    assert_eq!(r["body"]["project"], "mock-project");
+    assert_eq!(r["body"]["model"], "gem-model");
+
+    let (st, _, ev) = env
+        .anthropic(
+            "G",
+            req(vec![
+                first,
+                json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"Read","input":{"path":"b.rs"}}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"B"}]}),
+            ]),
+        )
+        .await;
+    assert_eq!(st, 200, "{ev:?}");
+    assert!(
+        text_of(&ev).contains("tool result received: B"),
+        "{}",
+        text_of(&ev)
+    );
+    let r = env.requests_for("gem-sub").pop().unwrap();
+    let call = &r["body"]["request"]["contents"][1]["parts"][0];
+    assert_eq!(call["thoughtSignature"], "gsig-1");
+    assert_eq!(
+        r["body"]["request"]["contents"][2]["parts"][0]["functionResponse"]["name"],
+        "Read"
+    );
+}
+
+#[tokio::test]
+async fn copilot_exchanges_github_login_for_api_token() {
+    let dir = temp_dir();
+    let login = write_login(
+        &dir.0,
+        "apps.json",
+        json!({"github.com:Iv1.b507a08c87ecfe98": {"oauth_token": "gh:cop-sub", "user": "me"}}),
+    );
+    let env = setup(&[("cop", ProviderKind::Copilot, "")], move |c| {
+        subscribe(c, "cop", login, None);
+    })
+    .await;
+    let (st, h, ev) = env
+        .anthropic("C", req(vec![json!({"role":"user","content":"hello"})]))
+        .await;
+    assert_eq!(st, 200, "{ev:?}");
+    assert_eq!(h["x-model-roulette-account"], "cop");
+    let r = env.requests_for("cop-sub").pop().unwrap();
+    assert_eq!(r["wire"], "openai");
+    assert_eq!(r["headers"]["authorization"], "Bearer cop-sub");
+    assert_eq!(r["headers"]["copilot-integration-id"], "vscode-chat");
 }

@@ -86,6 +86,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         if !roulette.usable(a) {
             let why = if !a.cfg.enabled {
                 "disabled".to_string()
+            } else if let Some(o) = &a.oauth {
+                format!(
+                    "not logged in (no {}; log in with {} or run `model-roulette login {}`)",
+                    o.path().display(),
+                    o.provider.cli_name(),
+                    a.id()
+                )
             } else {
                 format!(
                     "no API key (set {})",

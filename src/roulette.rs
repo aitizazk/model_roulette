@@ -75,7 +75,10 @@ impl std::fmt::Display for RouteError {
                 Ok(())
             }
             RouteError::Upstream(u) => write!(f, "{}", u.message),
-            RouteError::NoAccounts => write!(f, "no usable accounts configured (check API keys)"),
+            RouteError::NoAccounts => write!(
+                f,
+                "no usable accounts configured (check API keys / run `model-roulette login <account>`)"
+            ),
         }
     }
 }
@@ -109,7 +112,7 @@ impl Roulette {
 
     pub fn usable(&self, a: &Account) -> bool {
         a.cfg.enabled
-            && (a.api_key.is_some()
+            && (a.has_credentials()
                 || matches!(
                     a.cfg.provider,
                     crate::providers::ProviderKind::OpenaiCompatible
@@ -595,7 +598,9 @@ impl Roulette {
                     "model": a.cfg.model(),
                     "compact_model": a.cfg.compact_model(),
                     "enabled": a.cfg.enabled,
-                    "has_key": a.api_key.is_some(),
+                    "has_key": a.has_credentials(),
+                    "subscription": a.oauth.is_some(),
+                    "auth": a.auth_source(),
                     "available": self.usable(a) && remaining == 0,
                     "cooldown_remaining_secs": remaining,
                     "last_failure": s.last_failure,

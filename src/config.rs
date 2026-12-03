@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::providers::{Preset, ProviderKind, Wire};
+use crate::providers::{AuthMode, Preset, ProviderKind, Wire};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -202,6 +202,46 @@ pub struct AccountConfig {
     /// Set to false to keep an account in the file but out of rotation.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Subscription accounts: where the OAuth login is stored. Default:
+    /// `~/.model-roulette/credentials/<id>.json` if `model-roulette login`
+    /// created it, else the harness's own login file (Claude Code, Codex,
+    /// Gemini CLI, Copilot).
+    #[serde(default)]
+    pub credentials_file: Option<PathBuf>,
+    /// Subscription accounts: override the OAuth token endpoint (testing,
+    /// proxies). For Copilot this is the token-exchange URL.
+    #[serde(default)]
+    pub token_url: Option<String>,
+    /// `gemini_cli`: Google Cloud project for Code Assist. Discovered
+    /// automatically for personal accounts; required for Workspace/Enterprise
+    /// (or set GOOGLE_CLOUD_PROJECT).
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+impl Default for AccountConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider: ProviderKind::Anthropic,
+            model: None,
+            compact_model: None,
+            fast_model: None,
+            api_key: None,
+            api_key_env: None,
+            base_url: None,
+            auth: None,
+            context_window: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            headers: BTreeMap::new(),
+            drop_fields: Vec::new(),
+            enabled: true,
+            credentials_file: None,
+            token_url: None,
+            project: None,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -215,6 +255,11 @@ impl AccountConfig {
 
     pub fn wire(&self) -> Wire {
         self.preset().wire
+    }
+
+    /// Whether this account logs in with a subscription (OAuth).
+    pub fn is_subscription(&self) -> bool {
+        matches!(self.provider.auth(), AuthMode::OAuth(_))
     }
 
     pub fn model(&self) -> &str {
@@ -371,6 +416,57 @@ trigger_tokens = 12000           # compact on switch only above this size
 keep_recent_tokens = 8000        # recent context kept verbatim
 
 # Model IDs below are examples - replace with the models you have access to.
+# Accounts whose login/key is missing are skipped, so it's fine to keep
+# entries you don't use yet. `model-roulette status` shows which are ready.
+
+# ---- Subscriptions (OAuth login, no API key) ----------------------------
+# By default each one reuses the login of its own CLI (log in there once):
+#   claude_subscription -> Claude Code   (~/.claude/.credentials.json)
+#   chatgpt             -> Codex CLI     (~/.codex/auth.json)
+#   gemini_cli          -> Gemini CLI    (~/.gemini/oauth_creds.json)
+#   copilot             -> Copilot / VS Code (~/.config/github-copilot/apps.json)
+# Or log the account in directly (needed for a 2nd account of the same kind,
+# and on macOS where Claude Code keeps its login in the Keychain):
+#   model-roulette login <id>
+
+[[accounts]]
+id = "claude-max"
+provider = "claude_subscription"
+model = "claude-sonnet-5-5"
+compact_model = "claude-haiku-5-5"
+
+[[accounts]]
+id = "chatgpt"
+provider = "chatgpt"
+model = "gpt-5.6"
+# reasoning_effort = "medium"
+
+[[accounts]]
+id = "gemini-cli"
+provider = "gemini_cli"
+model = "gemini-3.1-pro-preview"
+compact_model = "gemini-3.5-flash"
+# project = "my-gcp-project"     # Workspace / Code Assist Standard+ only
+
+# [[accounts]]
+# id = "copilot"
+# provider = "copilot"
+# model = "claude-sonnet-4.5"    # any model your Copilot plan offers
+# compact_model = "gpt-5-mini"
+
+# A second subscription of the same kind: give it its own login.
+# [[accounts]]
+# id = "claude-max-2"
+# provider = "claude_subscription"
+#   then: model-roulette login claude-max-2
+
+# Coding plans that use an API key:
+# [[accounts]]
+# id = "glm"
+# provider = "zai"               # also: kimi, minimax
+# api_key_env = "ZAI_API_KEY"
+
+# ---- API keys (pay as you go) ---------------------------------------------
 
 [[accounts]]
 id = "claude"
@@ -384,7 +480,6 @@ id = "openai"
 provider = "openai"
 api_key_env = "OPENAI_API_KEY"
 model = "gpt-5.6"
-# reasoning_effort = "medium"
 
 [[accounts]]
 id = "gemini"
@@ -394,30 +489,18 @@ model = "gemini-3.1-pro-preview"
 compact_model = "gemini-3.5-flash"
 
 [[accounts]]
-id = "meta"
-provider = "meta"
-api_key_env = "META_API_KEY"
-model = "muse-spark-1.3"
-
-[[accounts]]
 id = "deepseek"
 provider = "deepseek"
 api_key_env = "DEEPSEEK_API_KEY"
 model = "deepseek-chat"
 
-# More of the same provider (a second account) works too:
-# [[accounts]]
-# id = "claude-2"
-# provider = "anthropic"
-# api_key_env = "ANTHROPIC_API_KEY_2"
-#
+# Also: meta, xai, openrouter, openai_compatible, anthropic_compatible.
 # Any OpenAI-compatible endpoint:
 # [[accounts]]
-# id = "openrouter"
+# id = "local"
 # provider = "openai_compatible"
-# base_url = "https://openrouter.ai/api/v1"
-# api_key_env = "OPENROUTER_API_KEY"
-# model = "qwen/qwen3-coder"
+# base_url = "http://localhost:11434/v1"
+# model = "qwen3-coder"
 "#;
 
 #[cfg(test)]
@@ -428,12 +511,25 @@ mod tests {
     fn example_config_parses() {
         let cfg: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.accounts.len(), 5);
+        assert_eq!(cfg.accounts.len(), 7);
+        assert!(cfg.accounts[0].is_subscription());
         assert_eq!(cfg.accounts[2].compact_model(), "gemini-3.5-flash");
         assert_eq!(
-            cfg.accounts[1].base_url().unwrap(),
+            cfg.accounts[4].base_url().unwrap(),
             "https://api.openai.com/v1"
         );
+        assert!(!cfg.accounts[4].is_subscription());
+    }
+
+    #[test]
+    fn provider_aliases() {
+        let cfg: Config = toml::from_str(
+            "[[accounts]]\nid='x'\nprovider='claude_max'\n[[accounts]]\nid='y'\nprovider='codex'\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.accounts[0].provider, ProviderKind::ClaudeSubscription);
+        assert_eq!(cfg.accounts[1].provider, ProviderKind::Chatgpt);
+        cfg.validate().unwrap();
     }
 
     #[test]

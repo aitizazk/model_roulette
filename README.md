@@ -4,8 +4,11 @@
 
 Pick `model-roulette` in Claude Code or Codex and keep working. When the
 current account hits a rate limit or runs out of credits, model-roulette
-compacts the conversation and continues on the next account (Anthropic,
-OpenAI, Gemini, Meta, DeepSeek, xAI, or any compatible endpoint). The
+compacts the conversation and continues on the next account. Accounts can be
+**subscriptions** (Claude Pro/Max, ChatGPT Plus/Pro, Google AI / Gemini CLI
+login, GitHub Copilot, GLM/Kimi/MiniMax coding plans) or **API keys**
+(Anthropic, OpenAI, Gemini, Meta, DeepSeek, xAI, OpenRouter, or any
+compatible endpoint). The
 harness never notices. Benched accounts come back into rotation when their
 limit resets.
 
@@ -25,6 +28,7 @@ Written in Rust (tokio + axum + reqwest) as a single small binary.
 
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
+- [Subscriptions](#subscriptions)
 - [Configuration](#configuration)
 - [Harness setup](#harness-setup)
 - [Providers](#providers)
@@ -42,8 +46,13 @@ cargo install --path .
 model-roulette init
 $EDITOR ~/.model-roulette/config.toml
 
-# 3. Export the keys referenced by api_key_env
-export ANTHROPIC_API_KEY=... OPENAI_API_KEY=... GEMINI_API_KEY=... META_API_KEY=... DEEPSEEK_API_KEY=...
+# 3a. Subscriptions: log in once with each provider's own CLI (claude, codex,
+#     gemini) - the proxy reuses those logins - or sign accounts in directly:
+model-roulette login claude-max
+# 3b. API keys: export the variables referenced by api_key_env
+export ANTHROPIC_API_KEY=... OPENAI_API_KEY=... GEMINI_API_KEY=...
+
+model-roulette status    # shows which accounts are ready
 
 # 4a. One-off: start the harness wired to the proxy (starts the proxy if needed)
 model-roulette launch claude-code
@@ -141,6 +150,52 @@ Small conversations (below `trigger_tokens`) are handed over as-is.
 * **DeepSeek `reasoning_content`** is echoed back inside tool loops.
 * Tool names are mapped to each provider's charset/length limits and back.
 * Gemini-incompatible JSON-schema keywords are stripped.
+
+## Subscriptions
+
+Subscription accounts log in with OAuth instead of an API key, exactly like
+the provider's own CLI, and talk to the same endpoint that CLI uses:
+
+| `provider` | Subscription | Login reused by default | Endpoint |
+|---|---|---|---|
+| `claude_subscription` | Claude Pro / Max | Claude Code: `~/.claude/.credentials.json` (or `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`) | Anthropic Messages API |
+| `chatgpt` | ChatGPT Plus / Pro / Business / Edu / Enterprise | Codex: `~/.codex/auth.json` | ChatGPT Codex backend (Responses API) |
+| `gemini_cli` | Google account: free tier, Google AI Pro / Ultra, Code Assist Standard / Enterprise | Gemini CLI: `~/.gemini/oauth_creds.json` | Gemini Code Assist |
+| `copilot` | GitHub Copilot Free / Pro / Pro+ / Business | Copilot (VS Code, CLI): `~/.config/github-copilot/apps.json` | Copilot chat completions |
+| `zai`, `kimi`, `minimax` | GLM Coding Plan, Kimi For Coding, MiniMax Coding Plan | API key from the plan (`ZAI_API_KEY`, ...) | their Anthropic-compatible endpoints |
+
+* **Reusing a CLI login** needs nothing but the account entry: log in with
+  `claude`, `codex login` or `gemini` as usual. The proxy re-reads that file
+  before each refresh and writes refreshed tokens back in the same format,
+  so the CLI and the proxy keep sharing one login.
+* **`model-roulette login <id>`** signs an account in directly (browser,
+  or paste the code/URL on a headless machine) and stores it in
+  `~/.model-roulette/credentials/<id>.json`. Use it for a **second account
+  of the same kind** (e.g. two Claude Max plans), and on **macOS for Claude**
+  (Claude Code keeps its login in the Keychain there). `credentials_file`
+  points an account at any other login file.
+* **Usage limits** are read from each service: Claude's 5-hour / weekly
+  windows (`anthropic-ratelimit-unified-*`), ChatGPT's `usage_limit_reached`
+  with `resets_in_seconds` and `x-codex-*-used-percent`, Gemini's "quota
+  will reset after ...". The account is benched until that exact reset time
+  and the session moves on.
+* **Expired or revoked logins** are refreshed automatically (a 401 triggers
+  one refresh and retry). If the refresh is refused, the account is benched
+  and `status` says to run `model-roulette login <id>`.
+* `gemini_cli` refreshes tokens with Gemini CLI's own OAuth client, which
+  is read from your local Gemini CLI install (npm global or Homebrew), so
+  keep Gemini CLI installed, or set `MODEL_ROULETTE_GOOGLE_CLIENT_ID` /
+  `MODEL_ROULETTE_GOOGLE_CLIENT_SECRET`.
+* `gemini_cli` finds (or creates, for the free tier) the Code Assist project
+  like Gemini CLI does. Workspace / Code Assist Standard+ accounts need
+  `project = "..."` or `GOOGLE_CLOUD_PROJECT`.
+* `copilot` has no default model: set `model` to one your plan offers.
+
+> **Terms of service.** Subscriptions are meant to be used through each
+> provider's own apps. Anthropic in particular restricts using Claude
+> Pro/Max logins in other tools, and other providers may enforce similar
+> rules or treat automated pooling as abuse. Using these accounts through a
+> proxy is at your own risk; API keys are the sanctioned route.
 
 ## Configuration
 
@@ -246,8 +301,16 @@ no proxy changes are needed. See [AGENTS.md](AGENTS.md).
 | `meta` | Chat Completions (OpenAI-compatible) | `https://api.meta.ai/v1` | `META_API_KEY` |
 | `deepseek` | Chat Completions | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
 | `xai` | Chat Completions | `https://api.x.ai/v1` | `XAI_API_KEY` |
+| `openrouter` | Chat Completions | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `zai` | Anthropic Messages | `https://api.z.ai/api/anthropic` | `ZAI_API_KEY` |
+| `kimi` | Anthropic Messages | `https://api.kimi.com/coding` | `KIMI_API_KEY` |
+| `minimax` | Anthropic Messages | `https://api.minimax.io/anthropic` | `MINIMAX_API_KEY` |
 | `openai_compatible` | Chat Completions | set `base_url` | set `api_key_env` |
 | `anthropic_compatible` | Anthropic Messages | set `base_url` | set `api_key_env` |
+| `claude_subscription` | Anthropic Messages (OAuth) | `https://api.anthropic.com` | login ([Subscriptions](#subscriptions)) |
+| `chatgpt` | Codex Responses (OAuth) | `https://chatgpt.com/backend-api/codex` | login |
+| `gemini_cli` | Code Assist (OAuth) | `https://cloudcode-pa.googleapis.com` | login |
+| `copilot` | Chat Completions (OAuth) | from the Copilot token | login |
 
 `model-roulette providers` prints the presets.
 
@@ -258,6 +321,7 @@ model-roulette init [--force]          write an example config
 model-roulette serve [--port N]        run the proxy
 model-roulette status [--json]         accounts, cooldowns, sessions
 model-roulette reset [ACCOUNT]         clear cooldowns
+model-roulette login <ACCOUNT> [--no-browser]   sign a subscription account in
 model-roulette providers               list provider presets
 model-roulette harnesses               list supported harnesses
 model-roulette setup <harness>         print manual setup instructions
@@ -302,9 +366,11 @@ cargo test     # unit + end-to-end tests (proxy + mock providers over HTTP)
 
 ## Limitations
 
-* **API keys only.** Consumer subscriptions (Claude Pro/Max, ChatGPT
-  Plus/Pro) can't be pooled this way. Passthrough of your own Claude Code
-  login for *non-roulette* models still works.
+* **Subscription endpoints are not public APIs.** They follow what the
+  official CLIs send (verified against Claude Code 2.1, Codex 0.173 and
+  Gemini CLI 0.72) and may change without notice; see the terms note under
+  [Subscriptions](#subscriptions). Real subscription accounts were not
+  exercised in development, only the mock.
 * **Provider-hosted tools** (Anthropic web search/code execution, OpenAI
   `web_search`, ...) only work on their own provider and are dropped when
   translating to another one.
